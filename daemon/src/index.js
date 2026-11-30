@@ -16,6 +16,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   downloadMediaMessage,
+  BufferJSON,
 } from 'baileys';
 
 const { HttpsProxyAgent } = hpkg;
@@ -26,8 +27,9 @@ const PROXY_URL = process.env.WA_PROXY || 'http://hatch-egress-proxy:3128';
 const agent = new HttpsProxyAgent(PROXY_URL);
 // Media downloads inside baileys use Node's native (undici) fetch, which
 // ignores https.Agent entirely; it needs an undici ProxyAgent passed as
-// `dispatcher` in the download options, or the fetch to mmg.whatsapp.net
-// goes direct and dies with "fetch failed".
+// `dispatcher` nested under `options` in the downloadMediaMessage options
+// (this fork destructures { options } — a flat { dispatcher } is dropped),
+// or the fetch to mmg.whatsapp.net goes direct and dies with "fetch failed".
 const dispatcher = new ProxyAgent(PROXY_URL);
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -127,15 +129,53 @@ function upsertContacts(list) {
 
 // Media cache: keep full message objects for recent media messages so a
 // /download call can fetch the file bytes. The flattened store keeps only
-// "[document: name]", which has no media keys.
+// "[document: name]", which has no media keys. The cache is persisted to
+// disk (one JSON file per message under DATA_DIR/media-cache, serialized
+// with BufferJSON so media keys survive) and reloaded on startup, so a
+// daemon restart no longer loses downloadable media.
+const MEDIA_DIR = path.join(DATA_DIR, 'media-cache');
+const MEDIA_CACHE_MAX = 100;
 const mediaCache = new Map();
-function cacheMediaMessage(msg) {
-  const m = msg?.message || {};
-  if (m.documentMessage || m.imageMessage || m.videoMessage || m.audioMessage || m.stickerMessage) {
-    mediaCache.set(msg.key.id, msg);
-    if (mediaCache.size > 100) mediaCache.delete(mediaCache.keys().next().value);
+function mediaFileFor(id) {
+  return path.join(MEDIA_DIR, String(id).replace(/[^A-Za-z0-9._-]+/g, '_') + '.json');
+}
+function pruneMediaCache() {
+  while (mediaCache.size > MEDIA_CACHE_MAX) {
+    const oldest = mediaCache.keys().next().value;
+    mediaCache.delete(oldest);
+    try { fs.unlinkSync(mediaFileFor(oldest)); } catch {}
   }
 }
+function cacheMediaMessage(msg) {
+  const m = msg?.message || {};
+  if (!(m.documentMessage || m.imageMessage || m.videoMessage || m.audioMessage || m.stickerMessage)) return;
+  const id = msg.key?.id;
+  if (!id) return;
+  mediaCache.delete(id);
+  mediaCache.set(id, msg);
+  try {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    fs.writeFileSync(mediaFileFor(id), JSON.stringify(msg, BufferJSON.replacer));
+  } catch {}
+  pruneMediaCache();
+}
+function loadMediaCache() {
+  try {
+    const files = fs.readdirSync(MEDIA_DIR)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => ({ f, t: fs.statSync(path.join(MEDIA_DIR, f)).mtimeMs }))
+      .sort((a, b) => a.t - b.t);
+    for (const { f } of files) {
+      try {
+        const msg = JSON.parse(fs.readFileSync(path.join(MEDIA_DIR, f), 'utf8'), BufferJSON.reviver);
+        if (msg?.key?.id) mediaCache.set(msg.key.id, msg);
+      } catch {}
+    }
+    pruneMediaCache();
+    log('media cache loaded:', mediaCache.size, 'messages');
+  } catch {}
+}
+loadMediaCache();
 
 function extractText(msg) {
   const m = msg.message || {};
@@ -343,7 +383,14 @@ const server = http.createServer(async (req, res) => {
       const m = msg.message || {};
       const type = m.documentMessage ? 'document' : m.imageMessage ? 'image' : m.videoMessage ? 'video' : m.audioMessage ? 'audio' : m.stickerMessage ? 'sticker' : null;
       if (!type) return json(res, 400, { error: 'not a media message' });
-      const buf = await downloadMediaMessage(msg, 'buffer', { logger, dispatcher });
+      // NOTE: this fork's downloadEncryptedContent destructures its third
+      // argument as { options }, so the dispatcher must be nested under
+      // `options` — passing it flat ({ dispatcher }) silently drops it and
+      // the fetch goes direct, which fails from the daemon's network.
+      // No reuploadRequest ctx: for messages whose sender never re-uploads
+      // (e.g. status broadcasts) that path waits indefinitely and hangs
+      // the endpoint.
+      const buf = await downloadMediaMessage(msg, 'buffer', { logger, options: { dispatcher } });
       const rawName = m.documentMessage?.fileName || `${body.id}.bin`;
       const safeName = path.basename(rawName).replace(/[^A-Za-z0-9._-]+/g, '_');
       const dlDir = path.join(DATA_DIR, 'downloads');
