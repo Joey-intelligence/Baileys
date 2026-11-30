@@ -15,13 +15,20 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  downloadMediaMessage,
 } from 'baileys';
 
 const { HttpsProxyAgent } = hpkg;
+import { ProxyAgent } from 'undici';
 // This VM reaches the internet only through an egress proxy. WhatsApp's
 // WebSocket must go through it or the TLS handshake fails (EPROTO).
 const PROXY_URL = process.env.WA_PROXY || 'http://hatch-egress-proxy:3128';
 const agent = new HttpsProxyAgent(PROXY_URL);
+// Media downloads inside baileys use Node's native (undici) fetch, which
+// ignores https.Agent entirely; it needs an undici ProxyAgent passed as
+// `dispatcher` in the download options, or the fetch to mmg.whatsapp.net
+// goes direct and dies with "fetch failed".
+const dispatcher = new ProxyAgent(PROXY_URL);
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const AUTH_DIR = process.env.WA_AUTH_DIR || path.join(ROOT, 'auth');
@@ -118,6 +125,18 @@ function upsertContacts(list) {
   saveChats(chats);
 }
 
+// Media cache: keep full message objects for recent media messages so a
+// /download call can fetch the file bytes. The flattened store keeps only
+// "[document: name]", which has no media keys.
+const mediaCache = new Map();
+function cacheMediaMessage(msg) {
+  const m = msg?.message || {};
+  if (m.documentMessage || m.imageMessage || m.videoMessage || m.audioMessage || m.stickerMessage) {
+    mediaCache.set(msg.key.id, msg);
+    if (mediaCache.size > 100) mediaCache.delete(mediaCache.keys().next().value);
+  }
+}
+
 function extractText(msg) {
   const m = msg.message || {};
   if (m.conversation) return { text: m.conversation, kind: 'text' };
@@ -199,7 +218,7 @@ async function startSock() {
     sock.ev.on('contacts.upsert', upsertContacts);
     sock.ev.on('contacts.update', upsertContacts);
     sock.ev.on('messages.upsert', ({ messages }) => {
-      for (const m of messages || []) recordMessage(m);
+      for (const m of messages || []) { recordMessage(m); cacheMediaMessage(m); }
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -316,6 +335,22 @@ const server = http.createServer(async (req, res) => {
       if (!jid || !body.text) return json(res, 400, { error: 'jid or number, and text, are required' });
       const sent = await sock.sendMessage(jid, { text: String(body.text) });
       return json(res, 200, { ok: true, id: sent?.key?.id || null, jid });
+    }
+    if (url.pathname === '/download' && req.method === 'POST') {
+      const body = await readBody(req);
+      const msg = body.id ? mediaCache.get(body.id) : null;
+      if (!msg) return json(res, 404, { error: 'message not in media cache (it may not have re-delivered since the last restart)' });
+      const m = msg.message || {};
+      const type = m.documentMessage ? 'document' : m.imageMessage ? 'image' : m.videoMessage ? 'video' : m.audioMessage ? 'audio' : m.stickerMessage ? 'sticker' : null;
+      if (!type) return json(res, 400, { error: 'not a media message' });
+      const buf = await downloadMediaMessage(msg, 'buffer', { logger, dispatcher });
+      const rawName = m.documentMessage?.fileName || `${body.id}.bin`;
+      const safeName = path.basename(rawName).replace(/[^A-Za-z0-9._-]+/g, '_');
+      const dlDir = path.join(DATA_DIR, 'downloads');
+      fs.mkdirSync(dlDir, { recursive: true });
+      const outPath = path.join(dlDir, safeName);
+      fs.writeFileSync(outPath, buf);
+      return json(res, 200, { ok: true, path: outPath, bytes: buf.length, filename: safeName });
     }
     return json(res, 404, { error: 'not found' });
   } catch (e) {
