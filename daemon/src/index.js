@@ -220,12 +220,18 @@ async function startSock() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     // WA's version endpoint returns different values per edge; an older
-    // client version gets its pairing socket dropped with a 401. Fetch a
-    // few times and take the newest version on offer. The fetch must go
-    // through the egress proxy or it silently returns a stale fallback.
+    // client version gets its socket dropped (401 while pairing, 405 once
+    // registered). fetchLatestWaWebVersion uses the global (undici) fetch,
+    // which IGNORES httpsAgent/httpAgent: the fetch must carry the undici
+    // ProxyAgent as `dispatcher`, or it goes direct, dies on this VM with
+    // a TLS error, and the only surviving candidate is the stale bundled
+    // fallback. That is exactly what looped on 405 on 2026-12-01: the
+    // daemon presented 2.3000.1043857760 hours after WhatsApp had moved
+    // to 2.3000.1056653580. Fetch via the dispatcher a few times (edges
+    // disagree) and take the newest version on offer.
     let version;
     const candidates = [];
-    const waOpts = { httpsAgent: agent, httpAgent: agent, proxy: false };
+    const waOpts = { dispatcher };
     for (let i = 0; i < 3; i++) {
       try { candidates.push((await fetchLatestWaWebVersion(waOpts)).version); } catch {}
     }
