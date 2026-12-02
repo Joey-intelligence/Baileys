@@ -1,4 +1,4 @@
-// Baileys WhatsApp daemon for Muse.
+// Joey WhatsApp daemon (Baileys).
 // Persistent connection to Yahel's WhatsApp (+972 55 883 6729) with a local
 // HTTP API on 127.0.0.1:3987 for reading chats/messages and sending.
 // Auth state lives in ../auth (multi-file). Messages are appended to
