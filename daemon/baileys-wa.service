@@ -1,5 +1,5 @@
 [Unit]
-Description=Baileys WhatsApp daemon for Muse
+Description=Joey WhatsApp daemon (Baileys)
 After=network-online.target
 Wants=network-online.target
 
